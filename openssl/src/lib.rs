@@ -191,6 +191,8 @@ pub mod rand;
 pub mod rsa;
 pub mod sha;
 pub mod sign;
+#[cfg(any(ossl350, boringssl))]
+pub mod slh_dsa;
 pub mod srtp;
 pub mod ssl;
 pub mod stack;

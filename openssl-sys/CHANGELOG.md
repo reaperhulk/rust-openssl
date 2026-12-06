@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+* Added SLH-DSA bindings on BoringSSL when using the `bindgen` feature.
+
 ## [v0.9.118] - 2026-11-01
 
 ### Added

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+* Added the `slh_dsa` module, with `SlhDsa` keys and `ParameterSet`, supporting SLH-DSA-SHA2-128s key generation, raw key import/export, and signing/verification with context strings on OpenSSL 3.5+ and BoringSSL.
+* Added `KeyType::SLH_DSA_SHA2_128S`.
+* Added `PkeyCtx::new_from_name`.
+
 ## [v0.10.82] - 2026-11-01
 
 ### Fixed

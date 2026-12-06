@@ -147,6 +147,7 @@ impl KeyType {
     pub const ML_KEM_512: KeyType = KeyType(c"ML-KEM-512");
     pub const ML_KEM_768: KeyType = KeyType(c"ML-KEM-768");
     pub const ML_KEM_1024: KeyType = KeyType(c"ML-KEM-1024");
+    pub const SLH_DSA_SHA2_128S: KeyType = KeyType(c"SLH-DSA-SHA2-128s");
 
     /// Returns the algorithm name as a C string.
     #[cfg(ossl300)]

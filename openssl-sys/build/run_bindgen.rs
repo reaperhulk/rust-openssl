@@ -76,6 +76,7 @@ const INCLUDES: &str = "
 #if defined(OPENSSL_IS_BORINGSSL)
 #include <openssl/mldsa.h>
 #include <openssl/mlkem.h>
+#include <openssl/slhdsa.h>
 #endif
 
 #if OPENSSL_VERSION_NUMBER >= 0x30200000

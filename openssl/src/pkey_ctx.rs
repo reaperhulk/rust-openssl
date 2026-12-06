@@ -68,8 +68,12 @@ use crate::bn::BigNumRef;
 #[cfg(not(any(boringssl, awslc)))]
 use crate::cipher::CipherRef;
 use crate::error::ErrorStack;
+#[cfg(ossl300)]
+use crate::lib_ctx::LibCtxRef;
 use crate::md::MdRef;
 use crate::nid::Nid;
+#[cfg(ossl300)]
+use crate::pkey::KeyType;
 use crate::pkey::{HasPrivate, HasPublic, Id, PKey, PKeyRef, Params, Private};
 use crate::rsa::Padding;
 use crate::sign::RsaPssSaltlen;
@@ -82,6 +86,8 @@ use libc::c_int;
 use libc::c_uint;
 use openssl_macros::corresponds;
 use std::convert::TryFrom;
+#[cfg(ossl300)]
+use std::ffi::CStr;
 use std::ptr;
 
 /// HKDF modes of operation.
@@ -154,6 +160,32 @@ impl PkeyCtx<()> {
     pub fn new_id(id: Id) -> Result<Self, ErrorStack> {
         unsafe {
             let ptr = cvt_p(ffi::EVP_PKEY_CTX_new_id(id.as_raw(), ptr::null_mut()))?;
+            Ok(PkeyCtx::from_ptr(ptr))
+        }
+    }
+
+    /// Creates a new pkey context for the algorithm named by `key_type`,
+    /// optionally taking a library context and property query string.
+    ///
+    /// This is required for algorithms that are only available via OpenSSL
+    /// 3.0+ providers and have no associated `Id`, such as ML-DSA or
+    /// SLH-DSA. For example, a context created this way can be used with
+    /// [`PkeyCtxRef::keygen_init`] and [`PkeyCtxRef::keygen`] to generate a
+    /// new key.
+    #[corresponds(EVP_PKEY_CTX_new_from_name)]
+    #[cfg(ossl300)]
+    pub fn new_from_name(
+        ctx: Option<&LibCtxRef>,
+        key_type: KeyType,
+        properties: Option<&CStr>,
+    ) -> Result<Self, ErrorStack> {
+        unsafe {
+            ffi::init();
+            let ptr = cvt_p(ffi::EVP_PKEY_CTX_new_from_name(
+                ctx.map_or(ptr::null_mut(), ForeignTypeRef::as_ptr),
+                key_type.as_cstr().as_ptr(),
+                properties.map_or(ptr::null(), |s| s.as_ptr()),
+            ))?;
             Ok(PkeyCtx::from_ptr(ptr))
         }
     }
