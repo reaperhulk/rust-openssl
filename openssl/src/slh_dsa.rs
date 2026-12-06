@@ -450,12 +450,6 @@ mod boring {
 mod tests {
     use super::*;
 
-    // From BoringSSL's crypto/slhdsa/slhdsa_keygen.txt (NIST ACVP).
-    const KAT_PRIV: &str = "2f896d61d9cd9038ca303394fadaa22a24ac5ec1d86a989ca2196c3c8632419c1a05a42fe300e87b16aee116cb2e236358e2c3e62632c9de03d08a535a0eb7e7";
-    const KAT_PUB: &str = "1a05a42fe300e87b16aee116cb2e236358e2c3e62632c9de03d08a535a0eb7e7";
-    const KAT_MSG: &[u8] = b"SLH-DSA test message";
-    const KAT_CONTEXT: &[u8] = b"rust-openssl";
-
     #[test]
     fn parameter_set_lengths() {
         let p = ParameterSet::SHA2_128S;
@@ -548,24 +542,9 @@ mod tests {
     }
 
     #[test]
-    fn known_answer() {
-        let p = ParameterSet::SHA2_128S;
-        let key = SlhDsa::private_key_from_raw_bytes(p, &hex::decode(KAT_PRIV).unwrap()).unwrap();
-        assert!(key.check_key().unwrap());
-        assert_eq!(key.raw_public_key().unwrap(), hex::decode(KAT_PUB).unwrap());
-
-        // A signature over KAT_MSG/KAT_CONTEXT produced by OpenSSL 3.5,
-        // checked on every backend for interoperability.
-        let sig = include_bytes!("../test/slh-dsa-sha2-128s.sig");
-        let public = SlhDsa::public_key_from_raw_bytes(p, &hex::decode(KAT_PUB).unwrap()).unwrap();
-        assert!(public.verify(KAT_MSG, KAT_CONTEXT, sig).unwrap());
-        assert!(!public.verify(KAT_MSG, b"", sig).unwrap());
-    }
-
-    #[test]
     fn check_key_rejects_inconsistent_keys() {
         let p = ParameterSet::SHA2_128S;
-        let good = hex::decode(KAT_PRIV).unwrap();
+        let good = acvp_vectors().remove(0).sk;
         // Corrupt PK.root, then SK.seed: either way the stored PK.root no
         // longer matches the one derived from the seeds.
         for i in [63, 0] {
@@ -622,5 +601,158 @@ mod tests {
         assert_eq!(ParameterSet::from_pkey(&ed), None);
         assert!(SlhDsa::from_pkey(ed).is_err());
         assert!(ErrorStack::get().errors().is_empty());
+    }
+
+    struct AcvpVector {
+        tc_id: String,
+        sk: Vec<u8>,
+        pk: Vec<u8>,
+        msg: Vec<u8>,
+        ctx: Vec<u8>,
+        sig: Vec<u8>,
+    }
+
+    /// Two deterministic ACVP signatures: one with an empty context (the
+    /// path that skips `set_context_string`) and one with a non-empty one.
+    fn acvp_vectors() -> Vec<AcvpVector> {
+        let data = include_str!("../test/slh-dsa-sha2-128s-acvp.txt");
+        let mut vectors = vec![];
+        for block in data.split("\n\n") {
+            let fields: std::collections::HashMap<&str, &str> = block
+                .lines()
+                .filter(|l| !l.starts_with('#') && !l.is_empty())
+                .map(|l| {
+                    let (k, v) = l.split_once('=').unwrap();
+                    (k.trim(), v.trim())
+                })
+                .collect();
+            if fields.is_empty() {
+                continue;
+            }
+            let bytes = |k: &str| hex::decode(fields[k]).unwrap();
+            vectors.push(AcvpVector {
+                tc_id: fields["tcId"].to_string(),
+                sk: bytes("sk"),
+                pk: bytes("pk"),
+                msg: bytes("msg"),
+                ctx: bytes("ctx"),
+                sig: bytes("sig"),
+            });
+        }
+        assert_eq!(vectors.len(), 2);
+        assert!(vectors.iter().any(|v| v.ctx.is_empty()));
+        assert!(vectors.iter().any(|v| !v.ctx.is_empty()));
+        vectors
+    }
+
+    /// Returns a context string that differs from `ctx`.
+    fn other_context(ctx: &[u8]) -> Vec<u8> {
+        if ctx.is_empty() {
+            vec![0]
+        } else {
+            let mut other = ctx.to_vec();
+            other[0] ^= 1;
+            other
+        }
+    }
+
+    #[test]
+    fn acvp_keys() {
+        let p = ParameterSet::SHA2_128S;
+        for v in acvp_vectors() {
+            let key = SlhDsa::private_key_from_raw_bytes(p, &v.sk).unwrap();
+            assert!(key.check_key().unwrap(), "tcId {}", v.tc_id);
+            assert_eq!(key.raw_public_key().unwrap(), v.pk, "tcId {}", v.tc_id);
+        }
+    }
+
+    #[test]
+    fn acvp_verify() {
+        let p = ParameterSet::SHA2_128S;
+        for v in acvp_vectors() {
+            let public = SlhDsa::public_key_from_raw_bytes(p, &v.pk).unwrap();
+            assert!(
+                public.verify(&v.msg, &v.ctx, &v.sig).unwrap(),
+                "tcId {}",
+                v.tc_id
+            );
+            // The context string is bound into the signature: any other
+            // context, including the empty one, must be rejected.
+            assert!(
+                !public
+                    .verify(&v.msg, &other_context(&v.ctx), &v.sig)
+                    .unwrap(),
+                "tcId {}",
+                v.tc_id
+            );
+            if !v.ctx.is_empty() {
+                assert!(
+                    !public.verify(&v.msg, b"", &v.sig).unwrap(),
+                    "tcId {}",
+                    v.tc_id
+                );
+            }
+        }
+        assert!(ErrorStack::get().errors().is_empty());
+    }
+
+    /// `SlhDsa::sign` is randomized, so its output can't be compared with
+    /// the vectors. Instead check that it verifies, with the verifier
+    /// checked against the vectors above, only under the same context.
+    #[test]
+    fn acvp_sign() {
+        let p = ParameterSet::SHA2_128S;
+        for v in acvp_vectors() {
+            let key = SlhDsa::private_key_from_raw_bytes(p, &v.sk).unwrap();
+            let public = SlhDsa::public_key_from_raw_bytes(p, &v.pk).unwrap();
+            let sig = key.sign(&v.msg, &v.ctx).unwrap();
+            assert!(
+                public.verify(&v.msg, &v.ctx, &sig).unwrap(),
+                "tcId {}",
+                v.tc_id
+            );
+            assert!(
+                !public.verify(&v.msg, &other_context(&v.ctx), &sig).unwrap(),
+                "tcId {}",
+                v.tc_id
+            );
+        }
+    }
+
+    /// OpenSSL can sign deterministically, so there the signatures can be
+    /// reproduced exactly. This sets the context the same way
+    /// `SlhDsa::sign` does.
+    #[test]
+    #[cfg(ossl350)]
+    fn acvp_sign_exact() {
+        use crate::cvt;
+        use crate::md_ctx::MdCtx;
+        use crate::ossl_param::OsslParamBuilder;
+        use foreign_types::ForeignTypeRef;
+
+        let p = ParameterSet::SHA2_128S;
+        for v in acvp_vectors() {
+            let key = SlhDsa::private_key_from_raw_bytes(p, &v.sk).unwrap();
+            let mut md_ctx = MdCtx::new().unwrap();
+            let pkey_ctx = md_ctx.digest_sign_init(None, key.as_pkey()).unwrap();
+            if !v.ctx.is_empty() {
+                pkey_ctx.set_context_string(&v.ctx).unwrap();
+            }
+
+            let mut builder = OsslParamBuilder::new().unwrap();
+            builder.add_int(c"deterministic", 1).unwrap();
+            let params = builder.to_param().unwrap();
+            unsafe {
+                cvt(ffi::EVP_PKEY_CTX_set_params(
+                    pkey_ctx.as_ptr(),
+                    params.as_ptr(),
+                ))
+                .unwrap();
+            }
+
+            let mut sig = vec![];
+            md_ctx.digest_sign_to_vec(&v.msg, &mut sig).unwrap();
+            assert!(sig == v.sig, "tcId {}", v.tc_id);
+        }
     }
 }
