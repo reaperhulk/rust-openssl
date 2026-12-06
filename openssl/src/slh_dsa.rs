@@ -11,11 +11,9 @@
 //! Only the "pure" signing mode (FIPS 205 §10.2) is supported, with an
 //! optional context string of at most 255 bytes.
 //!
-//! On OpenSSL an [`SlhDsa`] key is a thin wrapper around a [`PKey`], and can
-//! be converted to and from one to make use of the rest of the `PKey` API
-//! (e.g. DER/PEM serialization). On BoringSSL SLH-DSA is not exposed through
-//! `EVP_PKEY`, so keys are held as raw bytes and only the methods on
-//! [`SlhDsa`] are available.
+//! An [`SlhDsa`] key is a thin wrapper around a [`PKey`], and can be
+//! converted to and from one to make use of the rest of the `PKey` API
+//! (e.g. PKCS#8 and SubjectPublicKeyInfo serialization).
 //!
 //! # Examples
 //!
@@ -39,12 +37,14 @@
 //! [FIPS 205]: https://csrc.nist.gov/pubs/fips/205/final
 use std::ffi::CStr;
 use std::fmt;
-use std::marker::PhantomData;
 
+#[cfg(boringssl)]
+use crate::cvt_p;
 use crate::error::ErrorStack;
-use crate::pkey::{HasPrivate, HasPublic, Private, Public};
 #[cfg(ossl350)]
-use crate::pkey::{KeyType, PKey, PKeyRef};
+use crate::pkey::KeyType;
+use crate::pkey::{HasPrivate, HasPublic, PKey, PKeyRef, Private, Public};
+use foreign_types::ForeignType;
 
 /// The maximum length of a context string, per FIPS 205 §10.2.
 pub const MAX_CONTEXT_STRING_LEN: usize = 255;
@@ -60,9 +60,9 @@ enum Inner {
     Sha2_128s,
 }
 
-/// Static description of a parameter set and, on BoringSSL, the functions
-/// that implement it. Adding a parameter set means adding a variant to
-/// `Inner`, a constant to `ParameterSet`, and one of these.
+/// Static description of a parameter set. Adding a parameter set means
+/// adding a variant to `Inner`, a constant to `ParameterSet`, and one of
+/// these.
 struct Info {
     name: &'static CStr,
     public_key_len: usize,
@@ -79,10 +79,9 @@ static SHA2_128S: Info = Info {
     signature_len: 7856,
     #[cfg(boringssl)]
     boring: boring::Functions {
-        generate_key: ffi::SLHDSA_SHA2_128S_generate_key,
-        public_from_private: ffi::SLHDSA_SHA2_128S_public_from_private,
-        sign: ffi::SLHDSA_SHA2_128S_sign,
-        verify: ffi::SLHDSA_SHA2_128S_verify,
+        id: ffi::EVP_PKEY_SLH_DSA_SHA2_128S as libc::c_int,
+        alg: ffi::EVP_pkey_slh_dsa_sha2_128s,
+        generate_key_from_seed: ffi::SLHDSA_SHA2_128S_generate_key_from_seed,
     },
 };
 
@@ -91,7 +90,6 @@ impl ParameterSet {
     pub const SHA2_128S: ParameterSet = ParameterSet(Inner::Sha2_128s);
 
     /// All parameter sets supported by this build.
-    #[cfg(ossl350)]
     const ALL: &'static [ParameterSet] = &[ParameterSet::SHA2_128S];
 
     fn info(&self) -> &'static Info {
@@ -129,6 +127,22 @@ impl ParameterSet {
             Inner::Sha2_128s => KeyType::SLH_DSA_SHA2_128S,
         }
     }
+
+    /// Returns the parameter set of `pkey`, or `None` if it is not an
+    /// SLH-DSA key of a supported parameter set.
+    pub fn from_pkey<T>(pkey: &PKeyRef<T>) -> Option<ParameterSet> {
+        ParameterSet::ALL.iter().copied().find(|p| p.matches(pkey))
+    }
+
+    #[cfg(ossl350)]
+    fn matches<T>(&self, pkey: &PKeyRef<T>) -> bool {
+        pkey.is_a(self.key_type())
+    }
+
+    #[cfg(boringssl)]
+    fn matches<T>(&self, pkey: &PKeyRef<T>) -> bool {
+        pkey.id().as_raw() == self.info().boring.id
+    }
 }
 
 /// An SLH-DSA key.
@@ -137,22 +151,14 @@ impl ParameterSet {
 /// this crate.
 pub struct SlhDsa<T> {
     params: ParameterSet,
-    #[cfg(ossl350)]
     pkey: PKey<T>,
-    #[cfg(boringssl)]
-    key: boring::Key,
-    _p: PhantomData<T>,
 }
 
 impl<T> Clone for SlhDsa<T> {
     fn clone(&self) -> Self {
         SlhDsa {
             params: self.params,
-            #[cfg(ossl350)]
             pkey: self.pkey.clone(),
-            #[cfg(boringssl)]
-            key: self.key.clone(),
-            _p: PhantomData,
         }
     }
 }
@@ -170,29 +176,70 @@ impl<T> SlhDsa<T> {
     pub fn parameter_set(&self) -> ParameterSet {
         self.params
     }
+
+    /// Returns a reference to the underlying [`PKey`].
+    pub fn as_pkey(&self) -> &PKeyRef<T> {
+        &self.pkey
+    }
+
+    /// Wraps an existing [`PKey`], which must be an SLH-DSA key of a
+    /// parameter set supported by this module.
+    ///
+    /// Use [`ParameterSet::from_pkey`] to check whether a key is supported
+    /// without consuming it.
+    pub fn from_pkey(pkey: PKey<T>) -> Result<SlhDsa<T>, ErrorStack> {
+        let params = ParameterSet::from_pkey(&pkey)
+            .ok_or_else(|| ErrorStack::internal_error("not a supported SLH-DSA key"))?;
+        Ok(SlhDsa { params, pkey })
+    }
+
+    /// Returns the underlying [`PKey`].
+    pub fn into_pkey(self) -> PKey<T> {
+        self.pkey
+    }
+}
+
+impl<T> TryFrom<PKey<T>> for SlhDsa<T> {
+    type Error = ErrorStack;
+
+    fn try_from(pkey: PKey<T>) -> Result<SlhDsa<T>, ErrorStack> {
+        SlhDsa::from_pkey(pkey)
+    }
+}
+
+impl<T> From<SlhDsa<T>> for PKey<T> {
+    fn from(key: SlhDsa<T>) -> PKey<T> {
+        key.into_pkey()
+    }
 }
 
 impl SlhDsa<Private> {
     /// Generates a new random private key.
     pub fn generate(params: ParameterSet) -> Result<SlhDsa<Private>, ErrorStack> {
         #[cfg(ossl350)]
-        {
+        let pkey = {
             let mut ctx = crate::pkey_ctx::PkeyCtx::new_from_name(None, params.key_type(), None)?;
             ctx.keygen_init()?;
-            let pkey = ctx.keygen()?;
-            Ok(SlhDsa::from_parts(params, pkey))
-        }
+            ctx.keygen()?
+        };
         #[cfg(boringssl)]
-        {
-            Ok(SlhDsa::from_parts(params, boring::Key::generate(params)))
-        }
+        let pkey = unsafe {
+            ffi::init();
+            PKey::from_ptr(cvt_p(ffi::EVP_PKEY_generate_from_alg((params
+                .info()
+                .boring
+                .alg)(
+            )))?)
+        };
+        Ok(SlhDsa { params, pkey })
     }
 
     /// Creates a private key from its raw byte representation, as defined
     /// in FIPS 205 §9.1 (`SK.seed || SK.prf || PK.seed || PK.root`).
     ///
-    /// Errors if `bytes` is not exactly
-    /// [`ParameterSet::private_key_len`] bytes long.
+    /// Errors if `bytes` is not exactly [`ParameterSet::private_key_len`]
+    /// bytes long. The public half embedded in `bytes` is *not* checked
+    /// against the private half; use [`SlhDsa::check_key`] for that.
     pub fn private_key_from_raw_bytes(
         params: ParameterSet,
         bytes: &[u8],
@@ -203,17 +250,17 @@ impl SlhDsa<Private> {
             ));
         }
         #[cfg(ossl350)]
-        {
-            let pkey = PKey::private_key_from_raw_bytes_ex(None, params.key_type(), None, bytes)?;
-            Ok(SlhDsa::from_parts(params, pkey))
-        }
+        let pkey = PKey::private_key_from_raw_bytes_ex(None, params.key_type(), None, bytes)?;
         #[cfg(boringssl)]
-        {
-            Ok(SlhDsa::from_parts(
-                params,
-                boring::Key::from_private(params, bytes),
-            ))
-        }
+        let pkey = unsafe {
+            ffi::init();
+            PKey::from_ptr(cvt_p(ffi::EVP_PKEY_from_raw_private_key(
+                (params.info().boring.alg)(),
+                bytes.as_ptr(),
+                bytes.len(),
+            ))?)
+        };
+        Ok(SlhDsa { params, pkey })
     }
 }
 
@@ -233,28 +280,24 @@ impl SlhDsa<Public> {
             ));
         }
         #[cfg(ossl350)]
-        {
-            let pkey = PKey::public_key_from_raw_bytes_ex(None, params.key_type(), None, bytes)?;
-            Ok(SlhDsa::from_parts(params, pkey))
-        }
+        let pkey = PKey::public_key_from_raw_bytes_ex(None, params.key_type(), None, bytes)?;
         #[cfg(boringssl)]
-        {
-            Ok(SlhDsa::from_parts(params, boring::Key::from_public(bytes)))
-        }
+        let pkey = unsafe {
+            ffi::init();
+            PKey::from_ptr(cvt_p(ffi::EVP_PKEY_from_raw_public_key(
+                (params.info().boring.alg)(),
+                bytes.as_ptr(),
+                bytes.len(),
+            ))?)
+        };
+        Ok(SlhDsa { params, pkey })
     }
 }
 
 impl<T: HasPublic> SlhDsa<T> {
     /// Returns the raw public key, as defined in FIPS 205 §9.1.
     pub fn raw_public_key(&self) -> Result<Vec<u8>, ErrorStack> {
-        #[cfg(ossl350)]
-        {
-            self.pkey.raw_public_key()
-        }
-        #[cfg(boringssl)]
-        {
-            Ok(self.key.public.clone())
-        }
+        self.pkey.raw_public_key()
     }
 
     /// Returns the public half of this key.
@@ -275,147 +318,8 @@ impl<T: HasPublic> SlhDsa<T> {
         signature: &[u8],
     ) -> Result<bool, ErrorStack> {
         check_context(context)?;
-        #[cfg(ossl350)]
-        {
-            ossl::verify(&self.pkey, message, context, signature)
-        }
-        #[cfg(boringssl)]
-        {
-            Ok(self.key.verify(self.params, message, context, signature))
-        }
-    }
-}
-
-impl<T: HasPrivate> SlhDsa<T> {
-    /// Returns the raw private key, as defined in FIPS 205 §9.1.
-    pub fn raw_private_key(&self) -> Result<Vec<u8>, ErrorStack> {
-        #[cfg(ossl350)]
-        {
-            self.pkey.raw_private_key()
-        }
-        #[cfg(boringssl)]
-        {
-            Ok(self.key.private().to_vec())
-        }
-    }
-
-    /// Signs `message` with the given `context` string (which may be
-    /// empty), using the hedged "pure" SLH-DSA signing algorithm (FIPS 205
-    /// Algorithm 22).
-    ///
-    /// Errors if `context` is longer than [`MAX_CONTEXT_STRING_LEN`] bytes.
-    pub fn sign(&self, message: &[u8], context: &[u8]) -> Result<Vec<u8>, ErrorStack> {
-        check_context(context)?;
-        #[cfg(ossl350)]
-        {
-            ossl::sign(&self.pkey, message, context)
-        }
-        #[cfg(boringssl)]
-        {
-            self.key.sign(self.params, message, context)
-        }
-    }
-}
-
-impl<T> SlhDsa<T> {
-    #[cfg(ossl350)]
-    fn from_parts(params: ParameterSet, pkey: PKey<T>) -> SlhDsa<T> {
-        SlhDsa {
-            params,
-            pkey,
-            _p: PhantomData,
-        }
-    }
-
-    #[cfg(boringssl)]
-    fn from_parts(params: ParameterSet, key: boring::Key) -> SlhDsa<T> {
-        SlhDsa {
-            params,
-            key,
-            _p: PhantomData,
-        }
-    }
-}
-
-#[cfg(ossl350)]
-impl<T> SlhDsa<T> {
-    /// Returns a reference to the underlying [`PKey`].
-    pub fn as_pkey(&self) -> &PKeyRef<T> {
-        &self.pkey
-    }
-
-    /// Wraps an existing [`PKey`], which must be an SLH-DSA key of a
-    /// parameter set supported by this module.
-    pub fn from_pkey(pkey: PKey<T>) -> Result<SlhDsa<T>, ErrorStack> {
-        let params = ParameterSet::ALL
-            .iter()
-            .find(|p| pkey.is_a(p.key_type()))
-            .copied()
-            .ok_or_else(|| ErrorStack::internal_error("not a supported SLH-DSA key"))?;
-        Ok(SlhDsa::from_parts(params, pkey))
-    }
-
-    /// Returns the underlying [`PKey`].
-    pub fn into_pkey(self) -> PKey<T> {
-        self.pkey
-    }
-}
-
-#[cfg(ossl350)]
-impl<T> TryFrom<PKey<T>> for SlhDsa<T> {
-    type Error = ErrorStack;
-
-    fn try_from(pkey: PKey<T>) -> Result<SlhDsa<T>, ErrorStack> {
-        SlhDsa::from_pkey(pkey)
-    }
-}
-
-#[cfg(ossl350)]
-impl<T> From<SlhDsa<T>> for PKey<T> {
-    fn from(key: SlhDsa<T>) -> PKey<T> {
-        key.into_pkey()
-    }
-}
-
-fn check_context(context: &[u8]) -> Result<(), ErrorStack> {
-    if context.len() > MAX_CONTEXT_STRING_LEN {
-        return Err(ErrorStack::internal_error(
-            "SLH-DSA context string too long",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(ossl350)]
-mod ossl {
-    use crate::error::ErrorStack;
-    use crate::md_ctx::MdCtx;
-    use crate::pkey::{HasPrivate, HasPublic, PKeyRef};
-    use foreign_types::ForeignTypeRef;
-
-    pub(super) fn sign<T: HasPrivate>(
-        pkey: &PKeyRef<T>,
-        message: &[u8],
-        context: &[u8],
-    ) -> Result<Vec<u8>, ErrorStack> {
-        let mut md_ctx = MdCtx::new()?;
-        let pkey_ctx = md_ctx.digest_sign_init(None, pkey)?;
-        if !context.is_empty() {
-            pkey_ctx.set_context_string(context)?;
-        }
-        let mut signature = vec![];
-        md_ctx.digest_sign_to_vec(message, &mut signature)?;
-        Ok(signature)
-    }
-
-    pub(super) fn verify<T: HasPublic>(
-        pkey: &PKeyRef<T>,
-        message: &[u8],
-        context: &[u8],
-        signature: &[u8],
-    ) -> Result<bool, ErrorStack> {
-        let mut md_ctx = MdCtx::new()?;
-        let pkey_ctx = md_ctx.digest_verify_init(None, pkey)?;
+        let mut md_ctx = crate::md_ctx::MdCtx::new()?;
+        let pkey_ctx = md_ctx.digest_verify_init(None, &self.pkey)?;
         if !context.is_empty() {
             pkey_ctx.set_context_string(context)?;
         }
@@ -439,126 +343,106 @@ mod ossl {
     }
 }
 
+impl<T: HasPrivate> SlhDsa<T> {
+    /// Returns the raw private key, as defined in FIPS 205 §9.1.
+    pub fn raw_private_key(&self) -> Result<Vec<u8>, ErrorStack> {
+        self.pkey.raw_private_key()
+    }
+
+    /// Checks that the public half of the key (`PK.root`) is consistent
+    /// with the private half, by recomputing it.
+    ///
+    /// Keys loaded from raw bytes or from an encoded form are not checked
+    /// on import. Returns `Ok(false)` for an inconsistent key. This is
+    /// expensive: it costs about as much as generating a key.
+    pub fn check_key(&self) -> Result<bool, ErrorStack> {
+        #[cfg(ossl350)]
+        {
+            crate::pkey_ctx::PkeyCtx::new(&self.pkey)?.check()
+        }
+        #[cfg(boringssl)]
+        {
+            boring::check_key(self.params, &self.pkey)
+        }
+    }
+
+    /// Signs `message` with the given `context` string (which may be
+    /// empty), using the hedged "pure" SLH-DSA signing algorithm (FIPS 205
+    /// Algorithm 22).
+    ///
+    /// Errors if `context` is longer than [`MAX_CONTEXT_STRING_LEN`] bytes.
+    pub fn sign(&self, message: &[u8], context: &[u8]) -> Result<Vec<u8>, ErrorStack> {
+        check_context(context)?;
+        let mut md_ctx = crate::md_ctx::MdCtx::new()?;
+        let pkey_ctx = md_ctx.digest_sign_init(None, &self.pkey)?;
+        if !context.is_empty() {
+            pkey_ctx.set_context_string(context)?;
+        }
+        let mut signature = vec![];
+        md_ctx.digest_sign_to_vec(message, &mut signature)?;
+        if signature.len() != self.params.signature_len() {
+            return Err(ErrorStack::internal_error(
+                "unexpected SLH-DSA signature length",
+            ));
+        }
+        Ok(signature)
+    }
+}
+
+fn check_context(context: &[u8]) -> Result<(), ErrorStack> {
+    if context.len() > MAX_CONTEXT_STRING_LEN {
+        return Err(ErrorStack::internal_error(
+            "SLH-DSA context string too long",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(boringssl)]
 mod boring {
     use super::ParameterSet;
     use crate::error::ErrorStack;
+    use crate::pkey::{HasPrivate, PKeyRef};
     use libc::{c_int, c_void};
 
-    /// The BoringSSL functions implementing a parameter set. BoringSSL
-    /// exposes each parameter set as its own family of functions with
-    /// identical signatures.
+    /// The BoringSSL objects implementing a parameter set.
     pub(super) struct Functions {
-        pub(super) generate_key: unsafe extern "C" fn(*mut u8, *mut u8),
-        pub(super) public_from_private: unsafe extern "C" fn(*mut u8, *const u8),
-        pub(super) sign:
-            unsafe extern "C" fn(*mut u8, *const u8, *const u8, usize, *const u8, usize) -> c_int,
-        pub(super) verify: unsafe extern "C" fn(
-            *const u8,
-            usize,
-            *const u8,
-            *const u8,
-            usize,
-            *const u8,
-            usize,
-        ) -> c_int,
+        /// The `EVP_PKEY_id` of keys of this parameter set.
+        pub(super) id: c_int,
+        pub(super) alg: unsafe extern "C" fn() -> *const ffi::EVP_PKEY_ALG,
+        /// Derives a key pair from the first `3n` bytes of a private key
+        /// (`SK.seed || SK.prf || PK.seed`).
+        pub(super) generate_key_from_seed: unsafe extern "C" fn(*mut u8, *mut u8, *const u8),
     }
 
-    /// Raw key material. `private` is empty for public keys and is
-    /// cleansed on drop.
-    #[derive(Clone)]
-    pub(super) struct Key {
-        pub(super) public: Vec<u8>,
-        private: Vec<u8>,
-    }
+    /// Owned key bytes that are cleansed on drop.
+    struct Secret(Vec<u8>);
 
-    impl Drop for Key {
+    impl Drop for Secret {
         fn drop(&mut self) {
-            unsafe {
-                ffi::OPENSSL_cleanse(self.private.as_mut_ptr() as *mut c_void, self.private.len());
-            }
+            unsafe { ffi::OPENSSL_cleanse(self.0.as_mut_ptr() as *mut c_void, self.0.len()) };
         }
     }
 
-    impl Key {
-        pub(super) fn generate(params: ParameterSet) -> Key {
-            let info = params.info();
-            let mut public = vec![0; info.public_key_len];
-            let mut private = vec![0; info.private_key_len];
-            unsafe { (info.boring.generate_key)(public.as_mut_ptr(), private.as_mut_ptr()) };
-            Key { public, private }
+    pub(super) fn check_key<T: HasPrivate>(
+        params: ParameterSet,
+        pkey: &PKeyRef<T>,
+    ) -> Result<bool, ErrorStack> {
+        let info = params.info();
+        let private = Secret(pkey.raw_private_key()?);
+        if private.0.len() != info.private_key_len {
+            return Ok(false);
         }
-
-        /// `bytes` must have the parameter set's private key length.
-        pub(super) fn from_private(params: ParameterSet, bytes: &[u8]) -> Key {
-            let info = params.info();
-            debug_assert_eq!(bytes.len(), info.private_key_len);
-            let mut public = vec![0; info.public_key_len];
-            unsafe { (info.boring.public_from_private)(public.as_mut_ptr(), bytes.as_ptr()) };
-            Key {
-                public,
-                private: bytes.to_vec(),
-            }
-        }
-
-        /// `bytes` must have the parameter set's public key length.
-        pub(super) fn from_public(bytes: &[u8]) -> Key {
-            Key {
-                public: bytes.to_vec(),
-                private: vec![],
-            }
-        }
-
-        pub(super) fn private(&self) -> &[u8] {
-            &self.private
-        }
-
-        pub(super) fn sign(
-            &self,
-            params: ParameterSet,
-            message: &[u8],
-            context: &[u8],
-        ) -> Result<Vec<u8>, ErrorStack> {
-            let info = params.info();
-            // Guaranteed by the `HasPrivate` bound on the caller.
-            assert_eq!(self.private.len(), info.private_key_len);
-            let mut signature = vec![0; info.signature_len];
-            let r = unsafe {
-                (info.boring.sign)(
-                    signature.as_mut_ptr(),
-                    self.private.as_ptr(),
-                    message.as_ptr(),
-                    message.len(),
-                    context.as_ptr(),
-                    context.len(),
-                )
-            };
-            if r != 1 {
-                return Err(ErrorStack::internal_error("SLH-DSA signing failed"));
-            }
-            Ok(signature)
-        }
-
-        pub(super) fn verify(
-            &self,
-            params: ParameterSet,
-            message: &[u8],
-            context: &[u8],
-            signature: &[u8],
-        ) -> bool {
-            let info = params.info();
-            unsafe {
-                (info.boring.verify)(
-                    signature.as_ptr(),
-                    signature.len(),
-                    self.public.as_ptr(),
-                    message.as_ptr(),
-                    message.len(),
-                    context.as_ptr(),
-                    context.len(),
-                ) == 1
-            }
-        }
+        let mut public = vec![0; info.public_key_len];
+        let mut expected = Secret(vec![0; info.private_key_len]);
+        unsafe {
+            (info.boring.generate_key_from_seed)(
+                public.as_mut_ptr(),
+                expected.0.as_mut_ptr(),
+                private.0.as_ptr(),
+            )
+        };
+        Ok(crate::memcmp::eq(&expected.0, &private.0))
     }
 }
 
@@ -602,6 +486,7 @@ mod tests {
         let key = SlhDsa::generate(p).unwrap();
         assert_eq!(key.parameter_set(), p);
         assert_eq!(key.raw_private_key().unwrap().len(), p.private_key_len());
+        assert!(key.check_key().unwrap());
 
         let public = key.public_key().unwrap();
         assert_eq!(
@@ -666,6 +551,7 @@ mod tests {
     fn known_answer() {
         let p = ParameterSet::SHA2_128S;
         let key = SlhDsa::private_key_from_raw_bytes(p, &hex::decode(KAT_PRIV).unwrap()).unwrap();
+        assert!(key.check_key().unwrap());
         assert_eq!(key.raw_public_key().unwrap(), hex::decode(KAT_PUB).unwrap());
 
         // A signature over KAT_MSG/KAT_CONTEXT produced by OpenSSL 3.5,
@@ -677,29 +563,64 @@ mod tests {
     }
 
     #[test]
-    #[cfg(ossl350)]
+    fn check_key_rejects_inconsistent_keys() {
+        let p = ParameterSet::SHA2_128S;
+        let good = hex::decode(KAT_PRIV).unwrap();
+        // Corrupt PK.root, then SK.seed: either way the stored PK.root no
+        // longer matches the one derived from the seeds.
+        for i in [63, 0] {
+            let mut bad = good.clone();
+            bad[i] ^= 1;
+            let key = SlhDsa::private_key_from_raw_bytes(p, &bad).unwrap();
+            assert!(!key.check_key().unwrap());
+        }
+        assert!(ErrorStack::get().errors().is_empty());
+    }
+
+    #[test]
     fn pkey_conversions() {
         let key = SlhDsa::generate(ParameterSet::SHA2_128S).unwrap();
+        assert_eq!(
+            ParameterSet::from_pkey(key.as_pkey()),
+            Some(ParameterSet::SHA2_128S)
+        );
+        #[cfg(ossl350)]
         assert!(key.as_pkey().is_a(KeyType::SLH_DSA_SHA2_128S));
 
         let der = key.as_pkey().private_key_to_pkcs8().unwrap();
-        let pkey = PKey::private_key_from_pkcs8(&der).unwrap();
-        let key2 = SlhDsa::try_from(pkey).unwrap();
-        assert_eq!(key2.parameter_set(), ParameterSet::SHA2_128S);
-        assert_eq!(
-            key2.raw_private_key().unwrap(),
-            key.raw_private_key().unwrap()
-        );
-
         let spki = key.as_pkey().public_key_to_der().unwrap();
-        let public = SlhDsa::from_pkey(PKey::public_key_from_der(&spki).unwrap()).unwrap();
-        let sig = key.sign(b"message", b"").unwrap();
-        assert!(public.verify(b"message", b"", &sig).unwrap());
+        // BoringSSL's default PKCS#8/SPKI parsers don't include SLH-DSA;
+        // callers must parse with an explicit EVP_PKEY_ALG list there.
+        #[cfg(ossl350)]
+        {
+            let pkey = PKey::private_key_from_pkcs8(&der).unwrap();
+            let key2 = SlhDsa::try_from(pkey).unwrap();
+            assert_eq!(key2.parameter_set(), ParameterSet::SHA2_128S);
+            assert_eq!(
+                key2.raw_private_key().unwrap(),
+                key.raw_private_key().unwrap()
+            );
+
+            let public = SlhDsa::from_pkey(PKey::public_key_from_der(&spki).unwrap()).unwrap();
+            let sig = key.sign(b"message", b"").unwrap();
+            assert!(public.verify(b"message", b"", &sig).unwrap());
+        }
+        // id-slh-dsa-sha2-128s (RFC 9909) is 2.16.840.1.101.3.4.3.20.
+        let oid = [
+            0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x14,
+        ];
+        assert!(der.windows(oid.len()).any(|w| w == oid));
+        assert!(spki.windows(oid.len()).any(|w| w == oid));
 
         let pkey: PKey<Private> = key.into();
-        assert!(pkey.is_a(KeyType::SLH_DSA_SHA2_128S));
+        assert_eq!(
+            ParameterSet::from_pkey(&pkey),
+            Some(ParameterSet::SHA2_128S)
+        );
 
         let ed = PKey::generate_ed25519().unwrap();
+        assert_eq!(ParameterSet::from_pkey(&ed), None);
         assert!(SlhDsa::from_pkey(ed).is_err());
+        assert!(ErrorStack::get().errors().is_empty());
     }
 }

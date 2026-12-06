@@ -351,6 +351,26 @@ where
         Ok(())
     }
 
+    /// Validates the private key and its consistency with the public key,
+    /// for example via a pairwise check.
+    ///
+    /// Returns `Ok(false)` if the key is invalid.
+    #[corresponds(EVP_PKEY_check)]
+    #[cfg(ossl111)]
+    pub fn check(&mut self) -> Result<bool, ErrorStack> {
+        unsafe {
+            match ffi::EVP_PKEY_check(self.as_ptr()) {
+                1 => Ok(true),
+                0 => {
+                    // Discard the errors describing why the key is invalid.
+                    ErrorStack::get();
+                    Ok(false)
+                }
+                _ => Err(ErrorStack::get()),
+            }
+        }
+    }
+
     /// Prepares the context for signing using the private key.
     #[corresponds(EVP_PKEY_sign_init)]
     #[inline]
@@ -1005,10 +1025,11 @@ impl<T> PkeyCtxRef<T> {
         Ok(NonceType(nonce_type))
     }
 
-    /// Sets the context string for an ML-DSA signing or verification
-    /// operation, as defined in FIPS 204 §5.
+    /// Sets the context string for a signing or verification operation with
+    /// an algorithm that supports one, such as ML-DSA (FIPS 204 §5) or
+    /// SLH-DSA (FIPS 205 §10).
     ///
-    /// Requires OpenSSL 3.5.0 or newer.
+    /// Requires OpenSSL 3.5.0 or newer, or BoringSSL.
     #[cfg(ossl350)]
     #[corresponds(EVP_PKEY_CTX_set_params)]
     pub fn set_context_string(&mut self, context: &[u8]) -> Result<(), ErrorStack> {
@@ -1017,6 +1038,24 @@ impl<T> PkeyCtxRef<T> {
         let params = builder.to_param()?;
         unsafe {
             cvt(ffi::EVP_PKEY_CTX_set_params(self.as_ptr(), params.as_ptr()))?;
+        }
+        Ok(())
+    }
+
+    /// Sets the context string for a signing or verification operation with
+    /// an algorithm that supports one, such as ML-DSA (FIPS 204 §5) or
+    /// SLH-DSA (FIPS 205 §10).
+    ///
+    /// Requires OpenSSL 3.5.0 or newer, or BoringSSL.
+    #[cfg(boringssl)]
+    #[corresponds(EVP_PKEY_CTX_set1_signature_context_string)]
+    pub fn set_context_string(&mut self, context: &[u8]) -> Result<(), ErrorStack> {
+        unsafe {
+            cvt(ffi::EVP_PKEY_CTX_set1_signature_context_string(
+                self.as_ptr(),
+                context.as_ptr(),
+                context.len(),
+            ))?;
         }
         Ok(())
     }
